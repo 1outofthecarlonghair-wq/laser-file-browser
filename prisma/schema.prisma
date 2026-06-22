@@ -1,0 +1,23 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model Asset {
+  id          String   @id @default(uuid())
+  fileName    String
+  fileHash    String   @unique // SHA-256 for duplicate detection
+  originalZip String   // Name of the ZIP it came from
+  filePath    String   // Local path on disk where it is stored
+  webPath     String   // served via public/library
+  description String?
+  category    String   // seasons, holidays, shelves, tea holders, houses, animals, spiritual
+  tags        String   // comma-separated tags
+  createdAt   DateTime @default(now())
+}
