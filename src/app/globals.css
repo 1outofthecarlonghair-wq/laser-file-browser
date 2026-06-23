@@ -121,6 +121,7 @@ body {
   letter-spacing: -0.025em;
   background: linear-gradient(to right, #ffffff, #9ca3af);
   -webkit-background-clip: text;
+  background-clip: text;
   -webkit-text-fill-color: transparent;
 }
 
@@ -427,6 +428,7 @@ body {
   color: var(--text-secondary);
   display: -webkit-box;
   -webkit-line-clamp: 2;
+  line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
   height: 2.4rem;
