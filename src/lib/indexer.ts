@@ -8,10 +8,42 @@ import { analyzeAsset, AIConfig } from './ai';
 export interface ScanResult {
   zipFilesFound: number;
   zipFilesProcessed: number;
+  rawFilesFound?: number;
+  rawFilesProcessed?: number;
   assetsFound: number;
   assetsImported: number;
   duplicatesSkipped: number;
   errors: string[];
+}
+
+/**
+ * Recursively retrieves all file paths under a directory up to a maximum depth.
+ */
+function getFilesRecursively(dir: string, currentDepth = 0, maxDepth = 4): string[] {
+  const results: string[] = [];
+  if (currentDepth > maxDepth) return results;
+
+  try {
+    const list = fs.readdirSync(dir);
+    for (const file of list) {
+      const filePath = path.join(dir, file);
+      const stat = fs.statSync(filePath);
+      
+      if (stat.isDirectory()) {
+        const lowerName = file.toLowerCase();
+        // Skip common project and system dirs
+        if (['node_modules', '.git', '.next', 'public', 'library', 'dist', 'temp', 'tmp'].includes(lowerName)) {
+          continue;
+        }
+        results.push(...getFilesRecursively(filePath, currentDepth + 1, maxDepth));
+      } else {
+        results.push(filePath);
+      }
+    }
+  } catch (err) {
+    console.error(`Error reading directory ${dir}:`, err);
+  }
+  return results;
 }
 
 /**
@@ -34,7 +66,8 @@ function cleanFileName(originalName: string): { base: string; ext: string } {
 }
 
 /**
- * Scans a folder for .zip files, extracts images, deduplicates, writes to public/library, and runs AI analysis.
+ * Scans a folder recursively for .zip files and raw .svg/.png files,
+ * extracts/copies them, deduplicates, writes to public/library, and runs AI analysis.
  */
 export async function runScan(
   scanDir: string,
@@ -43,6 +76,8 @@ export async function runScan(
   const result: ScanResult = {
     zipFilesFound: 0,
     zipFilesProcessed: 0,
+    rawFilesFound: 0,
+    rawFilesProcessed: 0,
     assetsFound: 0,
     assetsImported: 0,
     duplicatesSkipped: 0,
@@ -62,16 +97,24 @@ export async function runScan(
       fs.mkdirSync(libraryDir, { recursive: true });
     }
 
-    // Read ZIP files in scan folder
-    const files = fs.readdirSync(scanDir);
-    const zipFiles = files.filter(f => path.extname(f).toLowerCase() === '.zip');
-    result.zipFilesFound = zipFiles.length;
+    // Read all files recursively in the scan directory
+    const allFilePaths = getFilesRecursively(scanDir);
+    
+    const zipFilePaths = allFilePaths.filter(f => path.extname(f).toLowerCase() === '.zip');
+    const rawFilePaths = allFilePaths.filter(f => {
+      const ext = path.extname(f).toLowerCase();
+      return ext === '.svg' || ext === '.png';
+    });
 
-    for (const zipFile of zipFiles) {
-      const zipPath = path.join(scanDir, zipFile);
+    result.zipFilesFound = zipFilePaths.length;
+    result.rawFilesFound = rawFilePaths.length;
+
+    // 1. Process ZIP Files
+    for (const zipFilePath of zipFilePaths) {
+      const zipFile = path.basename(zipFilePath);
       
       try {
-        const zip = new AdmZip(zipPath);
+        const zip = new AdmZip(zipFilePath);
         const zipEntries = zip.getEntries();
         
         let fileProcessedInZip = 0;
@@ -84,10 +127,19 @@ export async function runScan(
           const ext = path.extname(entryName).toLowerCase();
           
           if (ext === '.svg' || ext === '.png') {
+            const buffer = entry.getData();
+
+            // Skip macOS metadata files and invalid SVGs
+            if (ext === '.svg') {
+              const text = buffer.toString('utf-8');
+              if (text.includes('Mac OS X') || !text.includes('<svg')) {
+                continue;
+              }
+            }
+
             imagesInZip++;
             result.assetsFound++;
             
-            const buffer = entry.getData();
             const hash = computeBufferHash(buffer);
 
             // Check if this file hash already exists in DB
@@ -139,9 +191,9 @@ export async function runScan(
           }
         }
 
-        // Only delete zip if we read it successfully (even if it had 0 assets or all duplicates)
+        // Only delete zip if we read it successfully
         try {
-          fs.unlinkSync(zipPath);
+          fs.unlinkSync(zipFilePath);
           result.zipFilesProcessed++;
         } catch (delErr: any) {
           result.errors.push(`Successfully processed "${zipFile}" but failed to delete: ${delErr.message}`);
@@ -152,6 +204,96 @@ export async function runScan(
         console.error(`Error processing ZIP file "${zipFile}":`, err);
       }
     }
+
+    // 2. Process Raw Files (Direct Import)
+    for (const rawFilePath of rawFilePaths) {
+      const fileName = path.basename(rawFilePath);
+      
+      try {
+        const ext = path.extname(rawFilePath).toLowerCase();
+        const buffer = fs.readFileSync(rawFilePath);
+
+        // Skip macOS metadata files and invalid SVGs
+        if (ext === '.svg') {
+          const text = buffer.toString('utf-8');
+          if (text.includes('Mac OS X') || !text.includes('<svg')) {
+            try {
+              fs.unlinkSync(rawFilePath);
+            } catch (delErr) {
+              console.error(`Failed to delete macOS fork file ${fileName}:`, delErr);
+            }
+            continue;
+          }
+        }
+
+        result.assetsFound++;
+        const hash = computeBufferHash(buffer);
+
+        // Check if this file hash already exists in DB
+        const existingAsset = await prisma.asset.findUnique({
+          where: { fileHash: hash }
+        });
+
+        if (existingAsset) {
+          result.duplicatesSkipped++;
+          // Clean up duplicate raw files to keep the directory tidy
+          try {
+            fs.unlinkSync(rawFilePath);
+          } catch (delErr: any) {
+            result.errors.push(`Duplicate file "${fileName}" skipped but failed to delete: ${delErr.message}`);
+          }
+          continue;
+        }
+
+        // Clean the filename
+        const clean = cleanFileName(fileName);
+        let uniqueName = `${clean.base}${clean.ext}`;
+        let destPath = path.join(libraryDir, uniqueName);
+
+        // Handle duplicates in filename
+        if (fs.existsSync(destPath)) {
+          const hashSnippet = hash.substring(0, 8);
+          uniqueName = `${clean.base}-${hashSnippet}${clean.ext}`;
+          destPath = path.join(libraryDir, uniqueName);
+        }
+
+        // Write asset to library
+        fs.writeFileSync(destPath, buffer);
+
+        // Run AI or heuristic description and categorization
+        const analysis = await analyzeAsset(destPath, 'Direct Import', aiConfig);
+
+        // Save metadata to DB
+        const webPath = `/library/${uniqueName}`;
+        
+        await prisma.asset.create({
+          data: {
+            fileName: uniqueName,
+            fileHash: hash,
+            originalZip: 'Direct Import',
+            filePath: destPath,
+            webPath: webPath,
+            description: analysis.description,
+            category: analysis.category,
+            tags: analysis.tags.join(','),
+          }
+        });
+
+        // Delete raw file from scanner
+        try {
+          fs.unlinkSync(rawFilePath);
+          result.rawFilesProcessed = (result.rawFilesProcessed || 0) + 1;
+        } catch (delErr: any) {
+          result.errors.push(`Successfully processed "${fileName}" but failed to delete: ${delErr.message}`);
+        }
+
+        result.assetsImported++;
+      } catch (err: any) {
+        result.errors.push(`Error processing raw file "${fileName}": ${err.message}`);
+        console.error(`Error processing raw file "${fileName}":`, err);
+      }
+    }
+
   } catch (err: any) {
     result.errors.push(`Global scan error: ${err.message}`);
     console.error('Global scan error:', err);

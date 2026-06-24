@@ -15,7 +15,11 @@ export interface AnalysisResult {
   tags: string[];
 }
 
-const CATEGORIES = [
+/**
+ * Suggested categories shown to the model as examples.
+ * The model is free to invent new ones if none of these fit.
+ */
+const SUGGESTED_CATEGORIES = [
   'seasons',
   'holidays',
   'shelves',
@@ -23,6 +27,10 @@ const CATEGORIES = [
   'houses',
   'animals',
   'spiritual',
+  'signs',
+  'frames',
+  'organizers',
+  'jewelry',
   'other'
 ];
 
@@ -82,6 +90,15 @@ export function heuristicAnalyze(fileName: string, originalZip: string): Analysi
 }
 
 /**
+ * Normalizes a raw category string from the AI: lowercase, trimmed, max 30 chars.
+ * Does NOT reject unknown categories — that's the whole point.
+ */
+function normalizeCategory(raw: string): string {
+  if (!raw || typeof raw !== 'string') return 'other';
+  return raw.toLowerCase().trim().replace(/[^a-z0-9\s-]/g, '').slice(0, 30) || 'other';
+}
+
+/**
  * Sends file to the configured Local AI for categorization and descriptions.
  */
 export async function analyzeAsset(
@@ -116,40 +133,51 @@ export async function analyzeAsset(
     }
 
     const defaultPrompt = `
-You are an expert AI assistant that categorizes and describes files for a laser cutting library.
-Analyze the following file:
+You are an expert assistant helping organize a personal library of laser cutting design files.
+
+CONTEXT:
+These files are SVG or PNG designs made for laser cutters and vinyl cutters (e.g. Glowforge, xTool, Lightburn, Silhouette, Cricut). They are flat line-art vector paths representing objects to be cut from materials like wood, acrylic, leather, or paper. Common design types include: decorative shelves, tea light holders, candle holders, seasonal decorations, holiday ornaments, wall hangings, mandala art, animal silhouettes, fairy houses, miniature cottages, name signs, photo frames, organizers, and jewelry.
+
+ANALYZE THIS FILE:
 - File Name: "${path.basename(filePath)}"
-- Original ZIP: "${originalZip}"
+- Original Source: "${originalZip}"
 ${isSvg ? `- SVG XML Code Snippet:\n\`\`\`xml\n${fileData}\n\`\`\`` : ''}
 
-Analyze the design and provide:
-1. "description": A concise but detailed 1-2 sentence description of the visual elements in this design.
-2. "category": Must be exactly one of these: [${CATEGORIES.join(', ')}].
-3. "tags": An array of 3-7 descriptive tags (lowercase, simple keywords).
+YOUR TASK:
+Provide a structured JSON response with:
+1. "description": 1-2 sentences describing the visual elements someone would see in the finished, assembled cut design. Mention specific motifs (e.g. crescent moon, pine tree, butterflies, shelf with heart cutouts). Be concrete and visual, not generic.
+2. "category": A short, lowercase category label (1-3 words). Use one of these suggestions if it fits: [${SUGGESTED_CATEGORIES.join(', ')}]. You are free to create a new category if none of these accurately describe this design.
+3. "tags": An array of 3-7 lowercase keywords covering the object type, style, theme, and intended use.
 
-Respond ONLY with a valid JSON object matching this schema:
+Respond ONLY with valid JSON. No markdown, no explanation:
 {
   "description": "...",
   "category": "...",
   "tags": ["...", "..."]
 }
-Do not include any other markdown formatting outside of the JSON block itself.
 `;
 
-    const activePrompt = config.prompt ? `${config.prompt}\n\nFile Name: "${path.basename(filePath)}"` : defaultPrompt;
+    // Build the active prompt: custom instructions become the system context,
+    // and the structured analysis task always runs.
+    const systemMessage = config.prompt
+      ? config.prompt.trim()
+      : 'You are an expert assistant helping organize a library of laser cutting design files. Be precise, visual, and concise.';
+
+    const userPrompt = defaultPrompt.trim();
 
     let responseText = '';
 
     if (config.provider === 'ollama') {
       const ollamaEndpoint = `${config.endpoint.replace(/\/+$/, '')}/api/generate`;
-      
+
+      // Prepend system context before the analysis task for Ollama
+      const fullPrompt = `SYSTEM:\n${systemMessage}\n\n${userPrompt}`;
+
       const payload: any = {
         model: config.model,
-        prompt: activePrompt,
+        prompt: fullPrompt,
         stream: false,
-        options: {
-          temperature: 0.1
-        }
+        options: { temperature: 0.1 }
       };
 
       // Ollama vision models accept base64 image strings in "images" array (only for PNG)
@@ -175,39 +203,54 @@ Do not include any other markdown formatting outside of the JSON block itself.
     } else {
       // OpenAI-compatible protocol
       const openaiEndpoint = `${config.endpoint.replace(/\/+$/, '')}/v1/chat/completions`;
-      
-      const messages: any[] = [];
-      const userContent: any[] = [{ type: 'text', text: activePrompt }];
+
+      const messages: any[] = [
+        // System message carries the custom instructions (or default context)
+        { role: 'system', content: systemMessage },
+      ];
+
+      let userContent: any = userPrompt;
 
       if (isPng && fileData) {
-        userContent.push({
-          type: 'image_url',
-          image_url: {
-            url: `data:${mimeType};base64,${fileData}`
+        userContent = [
+          { type: 'text', text: userPrompt },
+          {
+            type: 'image_url',
+            image_url: { url: `data:${mimeType};base64,${fileData}` }
           }
+        ];
+      }
+
+      messages.push({ role: 'user', content: userContent });
+
+      let res = await fetch(openaiEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: config.model,
+          messages,
+          temperature: 0.1,
+          response_format: { type: 'json_object' }
+        })
+      });
+
+      // If it fails (e.g. 400 Bad Request due to unsupported response_format), retry without response_format
+      if (!res.ok) {
+        console.warn(`Local OpenAI API failed with response_format, retrying without it...`);
+        res = await fetch(openaiEndpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: config.model,
+            messages,
+            temperature: 0.1
+          })
         });
       }
 
-      messages.push({
-        role: 'user',
-        content: userContent
-      });
-
-      const payload = {
-        model: config.model,
-        messages,
-        temperature: 0.1,
-        response_format: { type: 'json_object' }
-      };
-
-      const res = await fetch(openaiEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-
       if (!res.ok) {
-        throw new Error(`Local OpenAI response error: ${res.statusText}`);
+        const errorBody = await res.text().catch(() => '');
+        throw new Error(`Local OpenAI response error ${res.status}: ${res.statusText}. Response: ${errorBody}`);
       }
 
       const json = await res.json();
@@ -223,12 +266,7 @@ Do not include any other markdown formatting outside of the JSON block itself.
     const result = JSON.parse(cleanedText);
     
     // Validate fields and normalize
-    let category = result.category ? result.category.toLowerCase().trim() : 'other';
-    if (!CATEGORIES.includes(category)) {
-      // Find closest category or default to other
-      const match = CATEGORIES.find(c => category.includes(c) || c.includes(category));
-      category = match || 'other';
-    }
+    const category = normalizeCategory(result.category);
 
     return {
       description: result.description || `Design from ${originalZip}`,

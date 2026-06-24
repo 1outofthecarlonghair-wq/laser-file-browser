@@ -18,31 +18,19 @@ interface Asset {
   createdAt: string;
 }
 
-const CATEGORIES = [
-  { id: 'all', label: 'All Items' },
-  { id: 'seasons', label: 'Seasons' },
-  { id: 'holidays', label: 'Holidays' },
-  { id: 'shelves', label: 'Shelves' },
-  { id: 'tea holders', label: 'Tea Holders' },
-  { id: 'houses', label: 'Houses' },
-  { id: 'animals', label: 'Animals' },
-  { id: 'spiritual', label: 'Spiritual' },
-  { id: 'other', label: 'Other/Uncategorized' }
-];
-
 export default function Home() {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [sortOption, setSortOption] = useState('date_desc');
-  
+  const [dbCategories, setDbCategories] = useState<string[]>([]);
+
   // Modals
   const [selectedAsset, setSelectedAsset] = useState<Asset | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [scanTriggeredCount, setScanTriggeredCount] = useState(0);
 
-  // Fetch all assets from DB
   const fetchAssets = async () => {
     setLoading(true);
     try {
@@ -58,41 +46,54 @@ export default function Home() {
     }
   };
 
+  const fetchCategories = async () => {
+    try {
+      const res = await fetch('/api/assets/categories');
+      if (res.ok) {
+        const data = await res.json();
+        setDbCategories(data.categories || []);
+      }
+    } catch (error) {
+      console.error('Failed to fetch categories:', error);
+    }
+  };
+
   useEffect(() => {
     fetchAssets();
+    fetchCategories();
   }, [scanTriggeredCount]);
 
-  // Compute counts for each category dynamically based on the full asset list
+  // Build sidebar list: 'All Items' pinned at top, then every distinct category from DB + assets
+  const sidebarCategories = useMemo(() => {
+    const fromAssets = assets.map(a => a.category?.toLowerCase().trim()).filter(Boolean);
+    const merged = Array.from(new Set([...dbCategories, ...fromAssets])).sort();
+    return [
+      { id: 'all', label: 'All Items' },
+      ...merged.map(c => ({
+        id: c,
+        label: c.charAt(0).toUpperCase() + c.slice(1),
+      })),
+    ];
+  }, [dbCategories, assets]);
+
+  // Compute per-category counts from loaded assets
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = { all: assets.length };
-    
-    // Initialize others to 0
-    CATEGORIES.forEach(cat => {
-      if (cat.id !== 'all') counts[cat.id] = 0;
-    });
-
     assets.forEach(asset => {
-      const cat = asset.category.toLowerCase();
-      if (counts[cat] !== undefined) {
-        counts[cat]++;
-      } else {
-        counts['other']++;
-      }
+      const cat = asset.category?.toLowerCase().trim() || 'other';
+      counts[cat] = (counts[cat] ?? 0) + 1;
     });
-
     return counts;
   }, [assets]);
 
-  // Client-side filtering and sorting for instant responsiveness
+  // Client-side filtering and sorting
   const filteredAndSortedAssets = useMemo(() => {
     let result = [...assets];
 
-    // 1. Filter by category
     if (selectedCategory !== 'all') {
-      result = result.filter(asset => asset.category.toLowerCase() === selectedCategory);
+      result = result.filter(a => a.category?.toLowerCase().trim() === selectedCategory);
     }
 
-    // 2. Filter by search query
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
       result = result.filter(asset => {
@@ -104,18 +105,11 @@ export default function Home() {
       });
     }
 
-    // 3. Sort
     result.sort((a, b) => {
-      if (sortOption === 'name_asc') {
-        return a.fileName.localeCompare(b.fileName);
-      } else if (sortOption === 'name_desc') {
-        return b.fileName.localeCompare(a.fileName);
-      } else if (sortOption === 'date_asc') {
-        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-      } else {
-        // date_desc
-        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
-      }
+      if (sortOption === 'name_asc') return a.fileName.localeCompare(b.fileName);
+      if (sortOption === 'name_desc') return b.fileName.localeCompare(a.fileName);
+      if (sortOption === 'date_asc') return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
 
     return result;
@@ -123,10 +117,9 @@ export default function Home() {
 
   const handleAssetUpdate = (updatedAsset: Asset) => {
     setAssets(prev => prev.map(a => a.id === updatedAsset.id ? updatedAsset : a));
-    // Also update current active selection if it's the one modified
-    if (selectedAsset?.id === updatedAsset.id) {
-      setSelectedAsset(updatedAsset);
-    }
+    if (selectedAsset?.id === updatedAsset.id) setSelectedAsset(updatedAsset);
+    // Refresh category list in case a new category was added
+    fetchCategories();
   };
 
   const handleAssetDelete = (id: string) => {
@@ -145,14 +138,14 @@ export default function Home() {
 
         <div className="sidebar-section-title">Categories</div>
         <ul className="category-list">
-          {CATEGORIES.map(cat => (
+          {sidebarCategories.map(cat => (
             <li
               key={cat.id}
               className={`category-item ${selectedCategory === cat.id ? 'active' : ''}`}
               onClick={() => setSelectedCategory(cat.id)}
             >
               <span>{cat.label}</span>
-              <span className="category-count">{categoryCounts[cat.id] || 0}</span>
+              <span className="category-count">{categoryCounts[cat.id] ?? 0}</span>
             </li>
           ))}
         </ul>
@@ -164,7 +157,7 @@ export default function Home() {
             style={{ width: '100%', justifyContent: 'center' }}
             onClick={() => setShowSettings(true)}
           >
-            ⚙ Settings & Indexer
+            ⚙ Settings &amp; Indexer
           </button>
         </div>
       </aside>
@@ -176,7 +169,7 @@ export default function Home() {
             <span className="search-icon">🔍</span>
             <input
               type="text"
-              placeholder="Search by name, description element, or tags..."
+              placeholder="Search by name, description, or tags..."
               className="search-input"
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
@@ -231,7 +224,7 @@ export default function Home() {
               border: '3px solid rgba(0, 242, 254, 0.1)',
               borderTopColor: 'var(--accent-blue)',
               borderRadius: '50%',
-              animation: 'fadeIn 1s linear infinite'
+              animation: 'spin 0.8s linear infinite'
             }}></span>
             <p style={{ color: 'var(--text-secondary)' }}>Loading catalog database...</p>
           </div>
@@ -252,7 +245,7 @@ export default function Home() {
             <p className="empty-state-desc">
               {searchQuery || selectedCategory !== 'all'
                 ? 'Try adjusting your search terms or selecting a different category filter.'
-                : 'Click "Scan Folder" or configure Settings to scan your directories and index your ZIP design collections.'}
+                : 'Click "Scan Folder" or configure Settings to scan your directories and index your design collections.'}
             </p>
             {!searchQuery && selectedCategory === 'all' && (
               <button
@@ -261,7 +254,7 @@ export default function Home() {
                 style={{ marginTop: '1.5rem' }}
                 onClick={() => setShowSettings(true)}
               >
-                Configure & Scan Now
+                Configure &amp; Scan Now
               </button>
             )}
           </div>
@@ -270,11 +263,12 @@ export default function Home() {
 
       {/* Asset Detail Overlay */}
       {selectedAsset && (
-        <AssetDetailModal
+      <AssetDetailModal
           asset={selectedAsset}
           onClose={() => setSelectedAsset(null)}
           onUpdate={handleAssetUpdate}
           onDelete={handleAssetDelete}
+          categories={dbCategories}
         />
       )}
 

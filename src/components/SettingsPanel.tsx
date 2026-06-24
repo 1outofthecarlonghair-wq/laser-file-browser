@@ -17,10 +17,10 @@ interface SettingsPanelProps {
 
 export default function SettingsPanel({ onClose, onScanComplete }: SettingsPanelProps) {
   const [scanDir, setScanDir] = useState('b:\\repo\\zips_to_scan');
-  const [aiEnabled, setAiEnabled] = useState(false);
-  const [aiProvider, setAiProvider] = useState<'ollama' | 'openai'>('ollama');
-  const [aiEndpoint, setAiEndpoint] = useState('http://localhost:11434');
-  const [aiModel, setAiModel] = useState('llava');
+  const [aiEnabled, setAiEnabled] = useState(true);
+  const [aiProvider, setAiProvider] = useState<'ollama' | 'openai'>('openai');
+  const [aiEndpoint, setAiEndpoint] = useState('http://127.0.0.1:1234');
+  const [aiModel, setAiModel] = useState('qwen/qwen3-vl-8b');
   const [aiPrompt, setAiPrompt] = useState('');
 
   // Scanning State
@@ -28,25 +28,84 @@ export default function SettingsPanel({ onClose, onScanComplete }: SettingsPanel
   const [scanResult, setScanResult] = useState<any>(null);
   const [error, setError] = useState('');
 
+  // Models list state
+  const [modelsList, setModelsList] = useState<string[]>([]);
+  const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const [modelsError, setModelsError] = useState('');
+  const [isInitialLoaded, setIsInitialLoaded] = useState(false);
+
+  // Function to fetch models dynamically
+  const fetchModels = async (provider: 'ollama' | 'openai', endpoint: string) => {
+    if (!endpoint) return;
+    setIsLoadingModels(true);
+    setModelsError('');
+    try {
+      const res = await fetch('/api/ai/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider, endpoint })
+      });
+      if (!res.ok) {
+        const errJson = await res.json();
+        throw new Error(errJson.error || `HTTP error ${res.status}`);
+      }
+      const data = await res.json();
+      setModelsList(data.models || []);
+    } catch (err: any) {
+      console.error('Error fetching models:', err);
+      setModelsError(err.message || 'Connection failed');
+      setModelsList([]);
+    } finally {
+      setIsLoadingModels(false);
+    }
+  };
+
   // Load configuration on mount
   useEffect(() => {
     const savedScanDir = localStorage.getItem('lfb_scanDir');
     if (savedScanDir) setScanDir(savedScanDir);
 
     const savedAiEnabled = localStorage.getItem('lfb_aiEnabled');
-    if (savedAiEnabled) setAiEnabled(savedAiEnabled === 'true');
+    let activeEnabled = true;
+    if (savedAiEnabled !== null) {
+      activeEnabled = savedAiEnabled === 'true';
+      setAiEnabled(activeEnabled);
+    } else {
+      setAiEnabled(true);
+    }
 
     const savedAiProvider = localStorage.getItem('lfb_aiProvider');
-    if (savedAiProvider) setAiProvider(savedAiProvider as 'ollama' | 'openai');
+    let activeProvider: 'ollama' | 'openai' = 'openai';
+    if (savedAiProvider) {
+      activeProvider = savedAiProvider as 'ollama' | 'openai';
+      setAiProvider(activeProvider);
+    } else {
+      setAiProvider('openai');
+    }
 
     const savedAiEndpoint = localStorage.getItem('lfb_aiEndpoint');
-    if (savedAiEndpoint) setAiEndpoint(savedAiEndpoint);
+    let activeEndpoint = 'http://127.0.0.1:1234';
+    if (savedAiEndpoint) {
+      activeEndpoint = savedAiEndpoint;
+      setAiEndpoint(activeEndpoint);
+    } else {
+      setAiEndpoint('http://127.0.0.1:1234');
+    }
 
     const savedAiModel = localStorage.getItem('lfb_aiModel');
-    if (savedAiModel) setAiModel(savedAiModel);
+    if (savedAiModel) {
+      setAiModel(savedAiModel);
+    } else {
+      setAiModel('qwen/qwen3-vl-8b');
+    }
 
     const savedAiPrompt = localStorage.getItem('lfb_aiPrompt');
     if (savedAiPrompt) setAiPrompt(savedAiPrompt);
+
+    setIsInitialLoaded(true);
+
+    // Initial fetch of models
+    fetchModels(activeProvider, activeEndpoint);
   }, []);
 
   // Save config on change
@@ -141,7 +200,10 @@ export default function SettingsPanel({ onClose, onScanComplete }: SettingsPanel
             <div className="scan-progress-title" style={{ color: 'var(--accent-blue)' }}>
               Scan Completed Successfully!
             </div>
-            <div className="scan-progress-grid">
+            <div className="scan-progress-grid" style={{
+              gridTemplateColumns: (scanResult.rawFilesFound && scanResult.rawFilesFound > 0) ? 'repeat(3, 1fr)' : 'repeat(4, 1fr)',
+              gap: '1rem 1.5rem'
+            }}>
               <div className="progress-stat">
                 <span className="progress-stat-label">ZIPs Found</span>
                 <span className="progress-stat-value">{scanResult.zipFilesFound}</span>
@@ -150,6 +212,20 @@ export default function SettingsPanel({ onClose, onScanComplete }: SettingsPanel
                 <span className="progress-stat-label">ZIPs Processed</span>
                 <span className="progress-stat-value">{scanResult.zipFilesProcessed}</span>
               </div>
+
+              {scanResult.rawFilesFound !== undefined && scanResult.rawFilesFound > 0 && (
+                <>
+                  <div className="progress-stat">
+                    <span className="progress-stat-label">Raw Files Found</span>
+                    <span className="progress-stat-value">{scanResult.rawFilesFound}</span>
+                  </div>
+                  <div className="progress-stat">
+                    <span className="progress-stat-label">Raw Processed</span>
+                    <span className="progress-stat-value">{scanResult.rawFilesProcessed}</span>
+                  </div>
+                </>
+              )}
+
               <div className="progress-stat">
                 <span className="progress-stat-label">New Designs</span>
                 <span className="progress-stat-value">{scanResult.assetsImported}</span>
@@ -198,14 +274,20 @@ export default function SettingsPanel({ onClose, onScanComplete }: SettingsPanel
                   <select
                     value={aiProvider}
                     onChange={e => {
-                      setAiProvider(e.target.value as 'ollama' | 'openai');
-                      if (e.target.value === 'ollama') {
-                        setAiEndpoint('http://localhost:11434');
-                        setAiModel('llava');
+                      const newProvider = e.target.value as 'ollama' | 'openai';
+                      setAiProvider(newProvider);
+                      let newEndpoint = '';
+                      let newModel = '';
+                      if (newProvider === 'ollama') {
+                        newEndpoint = 'http://localhost:11434';
+                        newModel = 'llava';
                       } else {
-                        setAiEndpoint('http://localhost:1234');
-                        setAiModel('local-model');
+                        newEndpoint = 'http://127.0.0.1:1234';
+                        newModel = 'qwen/qwen3-vl-8b';
                       }
+                      setAiEndpoint(newEndpoint);
+                      setAiModel(newModel);
+                      fetchModels(newProvider, newEndpoint);
                     }}
                     disabled={isScanning}
                   >
@@ -219,31 +301,107 @@ export default function SettingsPanel({ onClose, onScanComplete }: SettingsPanel
                     type="text"
                     value={aiEndpoint}
                     onChange={e => setAiEndpoint(e.target.value)}
+                    onBlur={() => fetchModels(aiProvider, aiEndpoint)}
                     disabled={isScanning}
                   />
                 </div>
               </div>
 
               <div className="settings-group">
-                <label>Model Name (e.g. llava, llama3-vision)</label>
-                <input
-                  type="text"
-                  placeholder="Input the name of your loaded model"
-                  value={aiModel}
-                  onChange={e => setAiModel(e.target.value)}
-                  disabled={isScanning}
-                />
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.4rem' }}>
+                  <label style={{ margin: 0 }}>Model Name</label>
+                  <button
+                    type="button"
+                    onClick={() => fetchModels(aiProvider, aiEndpoint)}
+                    disabled={isLoadingModels || isScanning}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      color: 'var(--accent-blue)',
+                      fontSize: '0.8rem',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '0.25rem',
+                      padding: '0.2rem 0.5rem',
+                      borderRadius: '4px',
+                      backgroundColor: 'rgba(0, 242, 254, 0.05)',
+                      transition: 'background 0.2s',
+                    }}
+                    onMouseEnter={e => e.currentTarget.style.backgroundColor = 'rgba(0, 242, 254, 0.12)'}
+                    onMouseLeave={e => e.currentTarget.style.backgroundColor = 'rgba(0, 242, 254, 0.05)'}
+                  >
+                    {isLoadingModels ? (
+                      <>
+                        <span className="spinner" style={{
+                          display: 'inline-block',
+                          width: '10px',
+                          height: '10px',
+                          border: '1px solid rgba(0, 242, 254, 0.2)',
+                          borderTopColor: 'var(--accent-blue)',
+                          borderRadius: '50%',
+                          animation: 'fadeIn 1s linear infinite'
+                        }}></span>
+                        Loading...
+                      </>
+                    ) : (
+                      '🔄 Fetch Models'
+                    )}
+                  </button>
+                </div>
+
+                {modelsList.length > 0 ? (
+                  <select
+                    value={aiModel}
+                    onChange={e => setAiModel(e.target.value)}
+                    disabled={isScanning || isLoadingModels}
+                    style={{
+                      width: '100%',
+                      padding: '0.75rem 1rem',
+                      backgroundColor: 'var(--bg-input)',
+                      border: '1px solid var(--border-color)',
+                      borderRadius: 'var(--radius-sm)',
+                      color: 'var(--text-primary)',
+                      outline: 'none',
+                      transition: 'border-color var(--transition-fast)'
+                    }}
+                  >
+                    {modelsList.map(model => (
+                      <option key={model} value={model}>
+                        {model}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                    <input
+                      type="text"
+                      placeholder="Input the name of your loaded model"
+                      value={aiModel}
+                      onChange={e => setAiModel(e.target.value)}
+                      disabled={isScanning || isLoadingModels}
+                    />
+                    {modelsError && (
+                      <span style={{ fontSize: '0.75rem', color: 'var(--accent-pink)' }}>
+                        Could not fetch models automatically ({modelsError}). Please input name manually.
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="settings-group">
-                <label>Custom System Prompt / Instructions (Optional)</label>
+                <label>Custom AI Instructions (System Context)</label>
                 <textarea
-                  placeholder="Customize prompt instructions. Leave blank to use default system instructions."
+                  placeholder={`Describe your collection so the AI understands what it's looking at. This is sent as a system message before every analysis — the structured JSON task always runs regardless.\n\nExample:\nThese files are SVG/PNG designs for laser cutters (Glowforge, xTool, Silhouette). They are flat line-art cut paths for wood, acrylic, or paper. Common types include: shelves, tea light holders, seasonal decorations, animals, fairy houses, signs, and wall art. Describe the finished, assembled piece — be concrete and visual, not generic.`}
                   value={aiPrompt}
                   onChange={e => setAiPrompt(e.target.value)}
                   disabled={isScanning}
-                  style={{ height: '80px', resize: 'none' }}
+                  style={{ height: '130px', resize: 'vertical', fontSize: '0.85rem', lineHeight: '1.5' }}
                 />
+                <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
+                  💡 Leave blank to use the built-in laser-cut library context. Your instructions replace the <em>system role</em> only — the file analysis prompt always runs.
+                </span>
               </div>
             </div>
           )}
